@@ -1,0 +1,116 @@
+name: seal-build
+
+# Upstream log4j 1.2 has no GitHub Actions CI; this workflow reproduces the
+# release build (mvn package with the bundle/jar plugins, source/target 1.4)
+# and runs the project's own Ant test suite (tests/build.xml "runAll"), which
+# pom.xml wires into Maven's test phase through maven-antrun-plugin.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated tests/build.xml targets to run instead of the full suite (e.g. 'Core Socket')"
+        required: false
+        default: ""
+
+env:
+  MAVEN_VERSION: 3.6.3
+  ANT_VERSION: 1.9.16
+  ZULU_JDK: zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JDK, Maven and Ant distributions
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/tools
+          key: tools-${{ runner.os }}-${{ runner.arch }}-${{ env.ZULU_JDK }}-maven-${{ env.MAVEN_VERSION }}-ant-${{ env.ANT_VERSION }}
+
+      - name: Download JDK 7, Maven ${{ env.MAVEN_VERSION }} and Ant ${{ env.ANT_VERSION }}
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/tools
+          # setup-java's zulu index no longer lists Java 7; fetch the last Zulu 7 build from Azul's CDN.
+          curl -fsSL -o ~/tools/${ZULU_JDK}.tar.gz "https://cdn.azul.com/zulu/bin/${ZULU_JDK}.tar.gz"
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ~/tools
+          curl -fsSL "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" | tar -xz -C ~/tools
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: /home/runner/tools/${{ env.ZULU_JDK }}.tar.gz
+          java-version: '7.0.352'
+          architecture: x64
+          cache: maven
+
+      - name: Put tools on PATH
+        run: |
+          echo "$HOME/tools/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+          echo "$HOME/tools/apache-ant-${ANT_VERSION}/bin" >> "$GITHUB_PATH"
+          # The runner image exports ANT_HOME for its own Ant 1.10 (Java 8+); point it at 1.9.
+          echo "ANT_HOME=$HOME/tools/apache-ant-${ANT_VERSION}" >> "$GITHUB_ENV"
+          echo "M2_HOME=$HOME/tools/apache-maven-${MAVEN_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Show toolchain
+        run: |
+          java -version
+          mvn -version
+          ant -version
+
+      - name: Build and test
+        env:
+          MAVEN_OPTS: -Dhttps.protocols=TLSv1.2 -Xmx1g
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/testlogs"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            # Build the artifact without the full suite, then run only the selected Ant targets.
+            mvn -B -e -Dmaven.site.skip=true -Dtests.target=prepare clean verify
+            ant -f tests/build.xml -Dlog4j.jar="$PWD/target/classes" -Dproject.lib.home="$PWD/target" \
+              -Dm2_repo="$HOME/.m2/repository" -Dhaltonfailure=yes \
+              ${{ inputs.test-filter }} 2>&1 | tee "$RUNNER_TEMP/testlogs/ant.log"
+          else
+            # Full release build; the test phase runs tests/build.xml "runAll".
+            mvn -B -e -Dmaven.site.skip=true clean verify 2>&1 | tee "$RUNNER_TEMP/testlogs/mvn.log"
+            # SocketAppenderTest has its own target ("Socket") outside runAll; it covers
+            # org.apache.log4j.net socket code, so run it too.
+            ant -f tests/build.xml -Dlog4j.jar="$PWD/target/classes" -Dproject.lib.home="$PWD/target" \
+              -Dm2_repo="$HOME/.m2/repository" -Dhaltonfailure=yes \
+              Socket 2>&1 | tee "$RUNNER_TEMP/testlogs/ant.log"
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP"/testlogs/*.log 2>/dev/null | awk '
+            /\[junit\] Testsuite: / { sub(/.*Testsuite: /, ""); suite=$0; next }
+            suite != "" && /\[junit\] Tests run: / {
+              line=$0; sub(/.*Tests run: /, "", line)
+              split(line, f, ", ")
+              r=f[1]; sub(/[^0-9].*/, "", r)
+              fl=f[2]; sub(/Failures: /, "", fl)
+              er=f[3]; sub(/Errors: /, "", er)
+              printf "SUITE %-60s run=%d failures=%d errors=%d\n", suite, r, fl, er
+              tr+=r; tf+=fl; te+=er; n++; suite=""
+            }
+            END {
+              printf "TOTAL: %d suites, %d tests run, %d passed, %d failures, %d errors\n", n, tr, tr-tf-te, tf, te
+            }'
+          if [ -z "${{ inputs.test-filter }}" ]; then
+            echo "SKIPPED: org.apache.log4j.varia.ErrorHandlerTestCase.test2 - order-dependent: only passes by reading output/temp left by test1 under JDK 6 method order (excluded via suite())"
+            echo "NOT RUN: org.apache.log4j.nt.NTEventLogAppenderTest - tests/build.xml target NTEventLogAppender is if=is-windows and needs the native NTEventLogAppender.dll; not part of runAll"
+          fi
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
